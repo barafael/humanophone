@@ -1,47 +1,9 @@
 //! Pure note allocation: given the currently held notes and the singers,
 //! decide which pitch each singer should sing. No I/O, no clocks.
 
-use serde::{Deserialize, Serialize};
+pub use morivar::{Part, Pitch};
 
-/// MIDI note number.
-pub type Pitch = u8;
 pub type SingerId = u32;
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Part {
-    Bass,
-    Tenor,
-    Alto,
-    Soprano,
-}
-
-impl Part {
-    pub const ALL: [Part; 4] = [Part::Soprano, Part::Alto, Part::Tenor, Part::Bass];
-
-    /// Inclusive comfortable range in MIDI note numbers.
-    pub fn range(self) -> (Pitch, Pitch) {
-        match self {
-            Part::Soprano => (60, 79), // C4–G5
-            Part::Alto => (53, 74),    // F3–D5
-            Part::Tenor => (48, 67),   // C3–G4
-            Part::Bass => (40, 60),    // E2–C4
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Part::Soprano => "Soprano",
-            Part::Alto => "Alto",
-            Part::Tenor => "Tenor",
-            Part::Bass => "Bass",
-        }
-    }
-
-    fn center(self) -> Pitch {
-        let (lo, hi) = self.range();
-        (lo + hi) / 2
-    }
-}
 
 /// A note that is currently sounding. `order` increases with each key press,
 /// so a higher value means more recently pressed.

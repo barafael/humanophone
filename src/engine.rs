@@ -40,13 +40,11 @@ pub struct Engine {
     due: Option<Millis>,
     /// First key event of the chord currently being gathered.
     window_start: Option<Millis>,
+    /// Pitches of the last allocation, ascending (for naming the chord).
+    sounding: Vec<Pitch>,
 }
 
 impl Engine {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     fn schedule(&mut self, at: Millis) {
         self.due = Some(self.due.map_or(at, |d| d.min(at)));
     }
@@ -128,9 +126,9 @@ impl Engine {
         self.singers.get(&id).and_then(|s| s.sent.flatten())
     }
 
-    /// Singers per part, in `Part::ALL` order.
-    pub fn counts(&self) -> [u8; 4] {
-        Part::ALL.map(|p| self.singers.values().filter(|s| s.part == p).count() as u8)
+    /// Pitches sounding as of the last `poll` that reallocated, ascending.
+    pub fn sounding(&self) -> &[Pitch] {
+        &self.sounding
     }
 
     /// When `poll` next needs to be called, if at all.
@@ -181,6 +179,9 @@ impl Engine {
         }
 
         let held = self.held(now);
+        self.sounding = held.iter().map(|h| h.pitch).collect();
+        self.sounding.sort_unstable();
+        self.sounding.dedup();
         let singers: Vec<SingerIn> = self
             .singers
             .iter()
@@ -209,7 +210,7 @@ mod tests {
     use Part::*;
 
     fn satb() -> Engine {
-        let mut e = Engine::new();
+        let mut e = Engine::default();
         for (id, part) in [(0, Soprano), (1, Alto), (2, Tenor), (3, Bass)] {
             e.add_singer(id, part, 0);
         }
@@ -335,7 +336,7 @@ mod tests {
 
     #[test]
     fn new_singer_gets_initial_rest() {
-        let mut e = Engine::new();
+        let mut e = Engine::default();
         e.add_singer(1, Soprano, 0);
         assert_eq!(e.poll(0), vec![(1, None)]);
     }

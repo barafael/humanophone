@@ -3,16 +3,16 @@ mod alloc;
 #[cfg(any(feature = "server", test))]
 mod engine;
 #[cfg(feature = "server")]
-mod hub;
-mod protocol;
+mod server;
 
-use alloc::{Part, Pitch};
 use dioxus::fullstack::{
     PostcardEncoding, UseWebsocket, WebSocketOptions, Websocket, WebsocketState, use_websocket,
 };
 use dioxus::prelude::*;
 use futures::StreamExt;
-use protocol::{ClientMsg, Role, ServerMsg, TIMEOUT_MS, midi_to_msg, note_name};
+use morivar::{
+    ClientMsg, PROTOCOL_VERSION, Part, Pitch, Role, ServerMsg, TIMEOUT_MS, midi_to_msg, note_name,
+};
 use std::collections::BTreeSet;
 
 type Socket = UseWebsocket<ClientMsg, ServerMsg, PostcardEncoding>;
@@ -26,35 +26,15 @@ fn main() {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(serve());
+        .block_on(server::serve(App));
 }
 
-/// Our own server instead of `dioxus::launch`, so we can turn off Nagle's
-/// algorithm: otherwise TCP holds back tiny packets (our 2–3 byte notes) for
-/// up to ~40 ms waiting to batch them.
-#[cfg(feature = "server")]
-async fn serve() {
-    use dioxus::fullstack::axum::{self, serve::ListenerExt};
-    use dioxus::server::{DioxusRouterExt, ServeConfig};
-
-    let addr = dioxus::cli_config::fullstack_address_or_localhost();
-    let router = axum::Router::new().serve_dioxus_application(ServeConfig::new(), App);
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .unwrap_or_else(|e| panic!("cannot bind {addr}: {e}"))
-        .tap_io(|tcp| {
-            let _ = tcp.set_nodelay(true);
-        });
-    println!("humanophone listening on http://{addr}");
-    axum::serve(listener, router).await.unwrap();
-}
-
-/// Websocket endpoint; the hub owns all state and the per-connection loop.
+/// Websocket endpoint; the server's actors own all state.
 #[get("/api/ws")]
 async fn connect(
     options: WebSocketOptions,
 ) -> Result<Websocket<ClientMsg, ServerMsg, PostcardEncoding>> {
-    Ok(options.on_upgrade(hub::serve_socket))
+    Ok(options.on_upgrade(|socket| server::connection::serve(socket, server::registry())))
 }
 
 /// Shared client state, provided via context.
@@ -63,6 +43,8 @@ struct Ctx {
     role: Signal<Option<Role>>,
     note: Signal<Option<Pitch>>,
     counts: Signal<[u8; 4]>,
+    /// Name of the chord being held, for the conductor.
+    chord: Signal<Option<String>>,
     taken: Signal<bool>,
     /// Bumped after each successful reconnect, so the conductor can re-send
     /// the keys and pedal it holds (the server released them on disconnect).
@@ -130,26 +112,30 @@ fn App() -> Element {
     let session = use_hook(|| {
         let session = load_session();
         // Queued first, so it is the first thing the server hears.
-        out.send(ClientMsg::Hello(session));
+        out.send(ClientMsg::hello(session));
         session
     });
     let ctx = use_context_provider(|| Ctx {
         role: Signal::new(None),
         note: Signal::new(None),
         counts: Signal::new([0; 4]),
+        chord: Signal::new(None),
         taken: Signal::new(false),
         reconnects: Signal::new(0),
         out,
         audio,
     });
 
-    let mut replaced = use_signal(|| false);
+    // Set when this page must stop for good: another tab took over, or the
+    // server speaks another protocol version (this page is out of date).
+    let mut stopped = use_signal(|| None::<String>);
 
     // Receive loop with manual reconnect and backoff (re-announcing our role afterwards).
     use_future(move || async move {
         let Ctx {
             role,
             mut counts,
+            mut chord,
             mut taken,
             mut reconnects,
             ..
@@ -183,11 +169,22 @@ fn App() -> Element {
                             }
                         }
                         ServerMsg::Singers(c) => counts.set(c),
+                        ServerMsg::Chord(name) => chord.set(name),
                         ServerMsg::ConductorTaken => taken.set(true),
                         ServerMsg::Ping => ctx.out.send(ClientMsg::Pong),
                         ServerMsg::Replaced => {
                             ctx.set_note(None);
-                            replaced.set(true);
+                            stopped.set(Some(
+                                "This page is open in another tab, which has taken over.".into(),
+                            ));
+                            return;
+                        }
+                        ServerMsg::Incompatible { server_version } => {
+                            ctx.set_note(None);
+                            stopped.set(Some(format!(
+                                "humanophone was updated: this page speaks protocol \
+                                 {PROTOCOL_VERSION}, the server {server_version}."
+                            )));
                             return;
                         }
                     }
@@ -197,7 +194,7 @@ fn App() -> Element {
                     sleep_ms(backoff).await;
                     backoff = (backoff * 2).min(4000);
                     socket.set(connect(WebSocketOptions::new()).await);
-                    if socket.send(ClientMsg::Hello(session)).await.is_err() {
+                    if socket.send(ClientMsg::hello(session)).await.is_err() {
                         continue;
                     }
                     match *role.peek() {
@@ -217,13 +214,13 @@ fn App() -> Element {
     });
 
     let connected = *socket.status().read() == WebsocketState::Open;
-    if replaced() {
+    if let Some(why) = stopped() {
         return rsx! {
             document::Style { {STYLE} }
             main {
                 h1 { "humanophone" }
-                p { "This page is open in another tab, which has taken over." }
-                p { class: "hint", "Reload here to use this tab instead." }
+                p { "{why}" }
+                p { class: "hint", "Reload to continue here." }
             }
         };
     }
@@ -337,7 +334,7 @@ fn Conductor() -> Element {
             }
             ClientMsg::Sustain(on) if on == *sustain.peek() => return,
             ClientMsg::Sustain(on) => sustain.set(on),
-            ClientMsg::SetRole(_) | ClientMsg::Hello(_) | ClientMsg::Pong => {}
+            ClientMsg::SetRole(_) | ClientMsg::Hello { .. } | ClientMsg::Pong => {}
         }
         ctx.out.send(msg);
     };
@@ -394,6 +391,7 @@ fn Conductor() -> Element {
                     "MIDI: {inputs.join(\", \")}"
                 }
             }
+            div { class: "chord", {(ctx.chord)().unwrap_or_default()} }
             Keyboard {
                 down,
                 on_note: move |(p, on)| send(if on { ClientMsg::NoteOn(p) } else { ClientMsg::NoteOff(p) }),
@@ -535,6 +533,7 @@ button:active, button.active { background: #3d5a80; border-color: #5b7fb0; }
 .note { font-size: min(40vw, 14rem); font-weight: 700; line-height: 1; color: #4a525c; transition: color .08s; }
 .note.on { color: #f2f0ed; }
 .row { display: flex; gap: .75rem; flex-wrap: wrap; }
+.chord { font-size: 3rem; font-weight: 700; min-height: 3.6rem; }
 .count { background: #22272e; padding: .4rem .7rem; border-radius: .4rem; }
 .keys { display: flex; height: 10rem; user-select: none; touch-action: none; }
 .key { position: relative; border: 1px solid #000; border-radius: 0 0 .3rem .3rem; display: flex; align-items: flex-end; justify-content: center; font-size: .7rem; padding-bottom: .3rem; }

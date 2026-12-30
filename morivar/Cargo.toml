@@ -1,0 +1,11 @@
+[package]
+name = "morivar"
+description = "The humanophone wire protocol, shared by server, web client and native clients"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+postcard = { version = "1", features = ["use-std"] }
