@@ -1,0 +1,21 @@
+[package]
+name = "client_utils"
+description = "Native humanophone clients: connection actor, TLS, shared CLI"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+morivar.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+futures.workspace = true
+postcard.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-tungstenite = { version = "0.30", features = ["connect", "__rustls-tls"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+webpki-roots = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

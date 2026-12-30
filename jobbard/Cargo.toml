@@ -1,0 +1,17 @@
+[package]
+name = "jobbard"
+description = "Play a song file to the humanophone as its conductor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+morivar.workspace = true
+client_utils.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+kord.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

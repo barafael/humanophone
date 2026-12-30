@@ -1,0 +1,14 @@
+# A short ii–V–I loop with a turnaround. Play with:
+#   cargo run -p jobbard -- jobbard/songs/example.txt --bpm 72 --loop
+
+Dm7     4
+G7      4
+Cmaj7   4
+Cmaj7   2
+A7      2
+
+Dm9     4
+G7b9    4
+C6add9  4       # kord spells 6/9 as 6add9
+C3 G3 E4 C5  4   # open voicing, spelled out
+-       2        # breathe
