@@ -17,24 +17,39 @@ use std::collections::BTreeSet;
 
 type Socket = UseWebsocket<ClientMsg, ServerMsg, PostcardEncoding>;
 
+#[cfg(not(feature = "server"))]
 fn main() {
-    #[cfg(not(feature = "server"))]
     dioxus::launch(App);
+}
 
-    #[cfg(feature = "server")]
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(server::serve(App));
+#[cfg(feature = "server")]
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    use dioxus::fullstack::axum::Extension;
+
+    dioxus::logger::initialize_default();
+    let router = dioxus::server::router(App).layer(Extension(server::start()));
+    let Err(e) = server::listen(router).await else {
+        return std::process::ExitCode::SUCCESS;
+    };
+    // What failed, then why, cause by cause.
+    let mut line = e.to_string();
+    let mut source = std::error::Error::source(&e);
+    while let Some(cause) = source {
+        line.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    eprintln!("humanophone: {line}");
+    std::process::ExitCode::FAILURE
 }
 
 /// Websocket endpoint; the server's actors own all state.
-#[get("/api/ws")]
+#[get("/api/ws", registry: dioxus::fullstack::axum::Extension<server::RegistryTx>)]
 async fn connect(
     options: WebSocketOptions,
 ) -> Result<Websocket<ClientMsg, ServerMsg, PostcardEncoding>> {
-    Ok(options.on_upgrade(|socket| server::connection::serve(socket, server::registry())))
+    let dioxus::fullstack::axum::Extension(registry) = registry;
+    Ok(options.on_upgrade(|socket| server::connection::serve(socket, registry)))
 }
 
 /// Shared client state, provided via context.

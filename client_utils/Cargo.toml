@@ -6,7 +6,7 @@ edition.workspace = true
 
 [dependencies]
 morivar.workspace = true
-anyhow.workspace = true
+thiserror.workspace = true
 clap.workspace = true
 futures.workspace = true
 postcard.workspace = true

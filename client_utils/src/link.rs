@@ -2,33 +2,48 @@
 
 use crate::Snapshot;
 use futures::{SinkExt, StreamExt};
-use morivar::{ClientMsg, Role, ServerMsg, TIMEOUT_MS};
+use morivar::{ClientMsg, PROTOCOL_VERSION, Role, ServerMsg, TIMEOUT_MS};
 use std::future::Future;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// What a [`Link`] tells its consumer.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub enum LinkEvent {
     Connected,
-    Disconnected(String),
+    Disconnected(Lost),
     Server(ServerMsg),
 }
 
+/// Why a connection ended; the link tries again.
+#[derive(Debug, thiserror::Error)]
+pub enum Lost {
+    #[error("cannot connect")]
+    Dial(#[source] WsError),
+    #[error("the connection failed")]
+    Socket(#[source] WsError),
+    #[error("the server said nothing for {0:?}")]
+    Silent(Duration),
+    #[error("the server closed the connection")]
+    Closed,
+    #[error("the server sent a message we cannot decode")]
+    Undecodable(#[source] postcard::Error),
+}
+
 /// Why a [`Link`] gave up for good.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
 pub enum Stop {
-    /// The server speaks another protocol version.
+    #[error("the server speaks protocol version {server_version}, we speak {PROTOCOL_VERSION}")]
     Incompatible { server_version: u16 },
-    /// Another client with our session took over.
+    #[error("another client with our session took over")]
     Replaced,
-    /// We asked to conduct, but someone else is.
+    #[error("someone else is conducting")]
     ConductorTaken,
 }
 
@@ -49,7 +64,7 @@ enum Session {
     /// Our input ended: we are done.
     Finished,
     /// The connection broke: reconnect.
-    Lost(String),
+    Lost(Lost),
     Stopped(Stop),
 }
 
@@ -94,7 +109,7 @@ impl Link {
                     }
                 }
                 Err(e) => {
-                    let _ = events.send(LinkEvent::Disconnected(e.to_string())).await;
+                    let _ = events.send(LinkEvent::Disconnected(Lost::Dial(e))).await;
                 }
             }
             if self
@@ -137,7 +152,7 @@ impl Link {
         let replay: Vec<ClientMsg> = self.snapshot.replay().collect();
         for msg in intro.into_iter().chain(replay) {
             if let Err(e) = ws.send(encode(&msg)).await {
-                return Session::Lost(e.to_string());
+                return Session::Lost(Lost::Socket(e));
             }
         }
         self.connects += 1;
@@ -152,27 +167,26 @@ impl Link {
                     };
                     self.snapshot.apply(&msg);
                     if let Err(e) = ws.send(encode(&msg)).await {
-                        return Session::Lost(e.to_string());
+                        return Session::Lost(Lost::Socket(e));
                     }
                 }
-                frame = timeout(Duration::from_millis(TIMEOUT_MS), ws.next()) => {
+                frame = timeout(SILENCE, ws.next()) => {
                     let msg = match frame {
-                        Err(_) => return Session::Lost("server went silent".into()),
-                        Ok(None) => return Session::Lost("closed by server".into()),
-                        Ok(Some(Err(e))) => return Session::Lost(e.to_string()),
+                        Err(_) => return Session::Lost(Lost::Silent(SILENCE)),
+                        Ok(None) | Ok(Some(Ok(Message::Close(_)))) => return Session::Lost(Lost::Closed),
+                        Ok(Some(Err(e))) => return Session::Lost(Lost::Socket(e)),
                         Ok(Some(Ok(Message::Binary(bytes)))) => {
                             match postcard::from_bytes::<ServerMsg>(&bytes) {
                                 Ok(msg) => msg,
-                                Err(e) => return Session::Lost(format!("undecodable message: {e}")),
+                                Err(e) => return Session::Lost(Lost::Undecodable(e)),
                             }
                         }
-                        Ok(Some(Ok(Message::Close(_)))) => return Session::Lost("closed by server".into()),
                         Ok(Some(Ok(_))) => continue, // native ping/pong, text: not ours
                     };
                     match msg {
                         ServerMsg::Ping => {
                             if let Err(e) = ws.send(encode(&ClientMsg::Pong)).await {
-                                return Session::Lost(e.to_string());
+                                return Session::Lost(Lost::Socket(e));
                             }
                         }
                         ServerMsg::Incompatible { server_version } => {
@@ -192,7 +206,9 @@ impl Link {
     }
 }
 
-async fn dial(url: String, connector: Option<Connector>) -> anyhow::Result<Ws> {
+const SILENCE: Duration = Duration::from_millis(TIMEOUT_MS);
+
+async fn dial(url: String, connector: Option<Connector>) -> Result<Ws, WsError> {
     // `true`: Nagle off, or tiny note messages wait up to ~40 ms to batch.
     let (ws, _) =
         tokio_tungstenite::connect_async_tls_with_config(url, None, true, connector).await?;

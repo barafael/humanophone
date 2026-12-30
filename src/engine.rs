@@ -146,21 +146,21 @@ impl Engine {
             .collect();
 
         if held.is_empty() {
-            // Nothing else sounds: let released notes ring for the grace period.
-            self.releasing
-                .retain(|_, (_, at)| now < *at + RELEASE_GRACE);
-            held.extend(
-                self.releasing
-                    .iter()
-                    .map(|(&pitch, &(order, _))| Held { pitch, order }),
-            );
-            if let Some(end) = self
-                .releasing
-                .values()
-                .map(|(_, at)| at + RELEASE_GRACE)
-                .min()
-            {
-                self.schedule(end);
+            // Nothing else sounds: the released notes ring on together until
+            // the grace after the last of them is over. (Each by its own
+            // release would end a chord let go over a few ms note by note,
+            // re-voicing the singers on the way out.)
+            let last = self.releasing.values().map(|&(_, at)| at).max();
+            match last.map(|at| at + RELEASE_GRACE) {
+                Some(end) if now < end => {
+                    held.extend(
+                        self.releasing
+                            .iter()
+                            .map(|(&pitch, &(order, _))| Held { pitch, order }),
+                    );
+                    self.schedule(end);
+                }
+                _ => self.releasing.clear(),
             }
         } else {
             self.releasing.clear();
@@ -222,6 +222,39 @@ mod tests {
         for (i, &n) in notes.iter().enumerate() {
             e.note_on(n, t + i as Millis * 5);
         }
+    }
+
+    /// Every poll the server would make from `from` to `to`: what changed.
+    fn drive(e: &mut Engine, from: Millis, to: Millis) -> Vec<(Millis, SingerId, Option<Pitch>)> {
+        let mut out = Vec::new();
+        while let Some(due) = e.next_deadline().filter(|&d| d <= to) {
+            let now = due.max(from);
+            out.extend(e.poll(now).into_iter().map(|(id, p)| (now, id, p)));
+        }
+        out
+    }
+
+    #[test]
+    fn a_chord_let_go_over_a_few_ms_goes_straight_to_rest() {
+        let mut e = satb();
+        play(&mut e, &[48, 64, 67, 72], 100);
+        drive(&mut e, 100, 300);
+        // The bass key first, the others 4 ms later: as the testbox's
+        // lossy scenario saw a conductor's NoteOffs arrive.
+        e.note_off(48, 1000);
+        for n in [64, 67, 72] {
+            e.note_off(n, 1004);
+        }
+        let changes = drive(&mut e, 1000, 2000);
+        assert!(
+            changes.iter().all(|&(_, _, p)| p.is_none()),
+            "re-voiced on the way out: {changes:?}"
+        );
+        assert_eq!(changes.len(), 4);
+        assert!(
+            changes.iter().all(|&(t, _, _)| t == 1004 + RELEASE_GRACE),
+            "{changes:?}"
+        );
     }
 
     #[test]

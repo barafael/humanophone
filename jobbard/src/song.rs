@@ -12,11 +12,35 @@
 //! with the root an octave down (or the slash note just below, as in `C/E`)
 //! for the basses. kord spells 6/9 chords `C6add9`. Beats default to 4.
 
-use anyhow::{Context, bail};
 use klib::core::base::Parsable;
 use klib::core::chord::{Chord, HasChord, HasRoot, HasSlash};
 use klib::core::note::{HasNoteId, Note};
 use morivar::{Pitch, parse_note};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SongError {
+    #[error("line {line}")]
+    Line {
+        line: usize,
+        #[source]
+        source: StepError,
+    },
+    #[error("the song has no steps")]
+    Empty,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StepError {
+    #[error("beats must be positive")]
+    Beats,
+    #[error("expected one chord symbol, or two or more note names like C4 E♭4")]
+    Notes,
+    /// kord's parser reports with anyhow; kept as the cause, untouched.
+    #[error("not a chord symbol kord knows")]
+    Chord(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("the chord reaches past MIDI's range")]
+    Range,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Step {
@@ -25,20 +49,22 @@ pub struct Step {
     pub beats: f64,
 }
 
-pub fn parse_song(text: &str) -> anyhow::Result<Vec<Step>> {
+pub fn parse_song(text: &str) -> Result<Vec<Step>, SongError> {
     let mut steps = Vec::new();
     for (n, line) in text.lines().enumerate() {
-        if let Some(step) = parse_line(line).with_context(|| format!("line {}: {line:?}", n + 1))? {
-            steps.push(step);
-        }
+        let step = parse_line(line).map_err(|source| SongError::Line {
+            line: n + 1,
+            source,
+        })?;
+        steps.extend(step);
     }
     if steps.is_empty() {
-        bail!("the song has no steps");
+        return Err(SongError::Empty);
     }
     Ok(steps)
 }
 
-fn parse_line(line: &str) -> anyhow::Result<Option<Step>> {
+fn parse_line(line: &str) -> Result<Option<Step>, StepError> {
     let line = line.split('#').next().unwrap_or_default();
     let mut tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.is_empty() {
@@ -52,7 +78,7 @@ fn parse_line(line: &str) -> anyhow::Result<Option<Step>> {
         _ => 4.0,
     };
     if !(beats > 0.0) {
-        bail!("beats must be positive");
+        return Err(StepError::Beats);
     }
 
     let mut notes: Vec<Pitch> = match tokens.as_slice() {
@@ -62,24 +88,24 @@ fn parse_line(line: &str) -> anyhow::Result<Option<Step>> {
         _ if tokens.iter().all(|t| parse_note(t).is_some()) => {
             tokens.iter().filter_map(|t| parse_note(t)).collect()
         }
-        _ => bail!("expected one chord symbol, or note names like C4 E♭4"),
+        _ => return Err(StepError::Notes),
     };
     notes.sort_unstable();
     notes.dedup();
     Ok(Some(Step { notes, beats }))
 }
 
-fn voice_chord(symbol: &str) -> anyhow::Result<Vec<Pitch>> {
-    let chord = Chord::parse(symbol).map_err(|e| anyhow::anyhow!("not a chord symbol ({e})"))?;
+fn voice_chord(symbol: &str) -> Result<Vec<Pitch>, StepError> {
+    let chord = Chord::parse(symbol).map_err(|e| StepError::Chord(e.into()))?;
     let mut notes: Vec<Pitch> = chord
         .chord()
         .into_iter()
         .map(midi)
         .collect::<Option<_>>()
-        .context("chord out of MIDI range")?;
-    let root = midi(chord.root()).context("chord out of MIDI range")?;
+        .ok_or(StepError::Range)?;
+    let root = midi(chord.root()).ok_or(StepError::Range)?;
     // `slash()` is the root unless the symbol names another bass note.
-    let bass_class = midi(chord.slash()).context("chord out of MIDI range")? % 12;
+    let bass_class = midi(chord.slash()).ok_or(StepError::Range)? % 12;
     // kord puts a slash note just below the root; we place the bass ourselves.
     notes.retain(|&p| p >= root);
     // The bass: the nearest pitch of its class below the root (the root an
@@ -87,7 +113,7 @@ fn voice_chord(symbol: &str) -> anyhow::Result<Vec<Pitch>> {
     let bass = (0..root)
         .rev()
         .find(|p| p % 12 == bass_class)
-        .context("chord root too low")?;
+        .ok_or(StepError::Range)?;
     notes.push(bass);
     Ok(notes)
 }
@@ -162,8 +188,38 @@ mod tests {
     #[test]
     fn errors_name_the_line() {
         let err = parse_song("C\nNotAChord!!\n").unwrap_err();
-        assert!(format!("{err:#}").contains("line 2"), "{err:#}");
-        assert!(parse_song("# nothing\n").is_err());
-        assert!(parse_song("C 0").is_err());
+        assert!(
+            matches!(
+                err,
+                SongError::Line {
+                    line: 2,
+                    source: StepError::Chord(_)
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(matches!(parse_song("# nothing\n"), Err(SongError::Empty)));
+        let beats = parse_song("C 0").unwrap_err();
+        assert!(
+            matches!(
+                beats,
+                SongError::Line {
+                    line: 1,
+                    source: StepError::Beats
+                }
+            ),
+            "{beats:?}"
+        );
+        let mixed = parse_song("C4 Am\n").unwrap_err();
+        assert!(
+            matches!(
+                mixed,
+                SongError::Line {
+                    source: StepError::Notes,
+                    ..
+                }
+            ),
+            "{mixed:?}"
+        );
     }
 }

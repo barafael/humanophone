@@ -12,14 +12,38 @@
 mod player;
 mod song;
 
-use anyhow::{Context, bail};
 use clap::Parser;
-use client_utils::{ConnectArgs, Link, LinkEvent, Printer, init_logging, random_session, tls};
+use client_utils::{
+    Chain, ConnectArgs, Link, LinkEvent, Printer, Stop, init_logging, random_session, tls,
+};
 use morivar::Role;
 use player::Player;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
+
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error("cannot read {}", .path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot play {}", .path.display())]
+    Song {
+        path: PathBuf,
+        #[source]
+        source: song::SongError,
+    },
+    #[error(transparent)]
+    Tls(#[from] tls::TlsError),
+    #[error("a task of ours failed")]
+    Join(#[from] tokio::task::JoinError),
+    #[error("stopped by the server")]
+    Stopped(#[source] Stop),
+}
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -41,13 +65,21 @@ struct Args {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     init_logging();
-    let args = Args::parse();
-    let text = tokio::fs::read_to_string(&args.song)
-        .await
-        .with_context(|| format!("cannot read {}", args.song.display()))?;
-    let steps = song::parse_song(&text)?;
+    client_utils::exit(run(Args::parse()).await)
+}
+
+async fn run(args: Args) -> Result<(), Error> {
+    let path = args.song.clone();
+    let text = match tokio::fs::read_to_string(&path).await {
+        Ok(text) => text,
+        Err(source) => return Err(Error::Read { path, source }),
+    };
+    let steps = match song::parse_song(&text) {
+        Ok(steps) => steps,
+        Err(source) => return Err(Error::Song { path, source }),
+    };
     info!("{} steps from {}", steps.len(), args.song.display());
 
     let session = args.connect.session.unwrap_or_else(random_session);
@@ -61,11 +93,14 @@ async fn main() -> anyhow::Result<()> {
     loop {
         match events_rx.recv().await {
             Some(LinkEvent::Connected) => break,
-            Some(LinkEvent::Disconnected(why)) => warn!("not connected yet: {why}"),
+            Some(LinkEvent::Disconnected(why)) => warn!("not connected yet: {}", Chain(&why)),
             Some(_) => {}
+            // The link ends before connecting only when the server stops it.
             None => {
-                let link = link.await?;
-                bail!("gave up before playing: {:?}", link.stopped);
+                return link
+                    .await?
+                    .stopped
+                    .map_or(Ok(()), |s| Err(Error::Stopped(s)));
             }
         }
     }
@@ -80,7 +115,7 @@ async fn main() -> anyhow::Result<()> {
     let link = link.await?;
     printer.await?;
     match link.stopped {
-        Some(stop) => bail!("stopped by the server: {stop:?}"),
+        Some(stop) => Err(Error::Stopped(stop)),
         None => Ok(()),
     }
 }

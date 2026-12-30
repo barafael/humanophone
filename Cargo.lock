@@ -565,12 +565,12 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 name = "client_utils"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "clap",
  "futures",
  "morivar",
  "postcard",
  "rustls",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing",
@@ -2060,6 +2060,7 @@ dependencies = [
  "kord",
  "morivar",
  "serde",
+ "thiserror 2.0.24",
  "tokio",
  "web-sys",
 ]
@@ -2423,11 +2424,11 @@ dependencies = [
 name = "jobbard"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "clap",
  "client_utils",
  "kord",
  "morivar",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
 ]
@@ -2893,11 +2894,11 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 name = "pekisch"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "clap",
  "client_utils",
  "midir",
  "morivar",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
 ]
@@ -3794,6 +3795,23 @@ checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
 dependencies = [
  "core-foundation-sys",
  "libc",
+]
+
+[[package]]
+name = "testbox"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "client_utils",
+ "futures",
+ "libc",
+ "morivar",
+ "postcard",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
 ]
 
 [[package]]

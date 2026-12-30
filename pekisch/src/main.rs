@@ -7,13 +7,35 @@
 //!
 //! Ctrl-C closes the MIDI port; the pipeline drains from there.
 
-use anyhow::{Context, bail};
 use clap::Parser;
-use client_utils::{ConnectArgs, Link, Printer, init_logging, random_session, tls};
-use midir::{Ignore, MidiInput, MidiInputPort};
+use client_utils::{ConnectArgs, Link, Printer, Stop, init_logging, random_session, tls};
+use midir::{ConnectError, Ignore, MidiInput, MidiInputPort};
 use morivar::{ClientMsg, Role, midi_to_msg};
+use std::process::ExitCode;
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::info;
+
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error("cannot open MIDI")]
+    Init(#[from] midir::InitError),
+    #[error("cannot read a MIDI input's name")]
+    PortInfo(#[from] midir::PortInfoError),
+    #[error("no MIDI input found")]
+    NoInput,
+    #[error("there are several MIDI inputs: choose one with --device")]
+    SeveralInputs,
+    #[error("no MIDI input matches --device")]
+    NoMatch,
+    #[error("cannot open the MIDI input")]
+    Connect(#[source] ConnectError<()>),
+    #[error(transparent)]
+    Tls(#[from] tls::TlsError),
+    #[error("a task of ours failed")]
+    Join(#[from] tokio::task::JoinError),
+    #[error("stopped by the server")]
+    Stopped(#[source] Stop),
+}
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -36,10 +58,12 @@ struct Args {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     init_logging();
-    let args = Args::parse();
+    client_utils::exit(run(Args::parse()).await)
+}
 
+async fn run(args: Args) -> Result<(), Error> {
     let mut midi = MidiInput::new("pekisch")?;
     midi.ignore(Ignore::All); // no sysex, clock, active sensing
     let ports = midi.ports();
@@ -66,7 +90,7 @@ async fn main() -> anyhow::Result<()> {
             },
             notes_tx,
         )
-        .map_err(|e| anyhow::anyhow!("cannot open MIDI input {port_name}: {e}"))?;
+        .map_err(|e| Error::Connect(ConnectError::new(e.kind(), ())))?;
     info!("reading MIDI from {port_name}");
 
     let session = args.connect.session.unwrap_or_else(random_session);
@@ -86,10 +110,7 @@ async fn main() -> anyhow::Result<()> {
     };
     printer.await?;
     match link.stopped {
-        Some(stop) => {
-            warn!("stopped by the server: {stop:?}");
-            bail!("{stop:?}")
-        }
+        Some(stop) => Err(Error::Stopped(stop)),
         None => Ok(()),
     }
 }
@@ -98,34 +119,36 @@ fn choose_port(
     midi: &MidiInput,
     ports: &[MidiInputPort],
     wanted: Option<&str>,
-) -> anyhow::Result<MidiInputPort> {
-    let names: Vec<String> = ports
+) -> Result<MidiInputPort, Error> {
+    let names = ports
         .iter()
-        .map(|p| midi.port_name(p).unwrap_or_else(|_| "?".into()))
-        .collect();
+        .map(|p| midi.port_name(p))
+        .collect::<Result<Vec<String>, _>>()?;
     let index = match wanted {
-        None if ports.len() == 1 => 0,
-        None if ports.is_empty() => bail!("no MIDI input found"),
-        None => bail!(
-            "several MIDI inputs, choose one with --device:\n{}",
-            list(&names)
-        ),
+        None if ports.len() == 1 => Some(0),
+        None if ports.is_empty() => return Err(Error::NoInput),
+        None => {
+            list(&names);
+            return Err(Error::SeveralInputs);
+        }
         Some(w) => match w.parse::<usize>() {
-            Ok(i) if i < ports.len() => i,
+            Ok(i) if i < ports.len() => Some(i),
             _ => names
                 .iter()
-                .position(|n| n.to_lowercase().contains(&w.to_lowercase()))
-                .with_context(|| format!("no MIDI input matches {w:?}:\n{}", list(&names)))?,
+                .position(|n| n.to_lowercase().contains(&w.to_lowercase())),
         },
+    };
+    let Some(index) = index else {
+        list(&names);
+        return Err(Error::NoMatch);
     };
     Ok(ports[index].clone())
 }
 
-fn list(names: &[String]) -> String {
-    names
-        .iter()
-        .enumerate()
-        .map(|(i, n)| format!("  {i}: {n}"))
-        .collect::<Vec<_>>()
-        .join("\n")
+/// The inputs to choose from, for when the choice failed.
+fn list(names: &[String]) {
+    eprintln!("MIDI inputs:");
+    for (i, n) in names.iter().enumerate() {
+        eprintln!("  {i}: {n}");
+    }
 }

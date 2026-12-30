@@ -1,4 +1,4 @@
-use crate::LinkEvent;
+use crate::{Chain, LinkEvent};
 use morivar::{Part, ServerMsg};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -15,7 +15,7 @@ impl Printer {
         while let Some(event) = events.recv().await {
             match event {
                 LinkEvent::Connected => info!("connected"),
-                LinkEvent::Disconnected(why) => warn!("disconnected: {why}"),
+                LinkEvent::Disconnected(why) => warn!("disconnected: {}", Chain(&why)),
                 LinkEvent::Server(ServerMsg::Chord(name)) => {
                     if let Some(name) = &name {
                         info!("chord: {name}");

@@ -2,10 +2,14 @@
 //! note path (the choir never waits for it).
 //!
 //! kord is slow: ~150 ms per chord in release, seconds in debug builds. So
-//! the namer runs on its own thread (see `server::serve`), reads only the
-//! latest voicing (`watch`), and caches every name it has worked out.
+//! the namer works it out on tokio's blocking pool, reads only the latest
+//! voicing (`watch`), and caches every name it has worked out.
 
-use klib::core::{base::HasName, chord::Chord, note::Note};
+use klib::core::{
+    base::HasName,
+    chord::{Chord, HasRoot},
+    note::{HasNoteId, Note},
+};
 use morivar::Pitch;
 use std::collections::HashMap;
 use tokio::sync::watch;
@@ -28,11 +32,23 @@ impl ChordNamer {
     ) -> Self {
         while sounding.changed().await.is_ok() {
             let voicing = close_voicing(&sounding.borrow_and_update());
-            let name = self
-                .cache
-                .entry(voicing)
-                .or_insert_with_key(|v| name_close_voicing(v))
-                .clone();
+            let name = match self.cache.get(&voicing) {
+                Some(name) => name.clone(),
+                None => {
+                    let v = voicing.clone();
+                    let name =
+                        match tokio::task::spawn_blocking(move || name_close_voicing(&v)).await {
+                            Ok(name) => name,
+                            Err(e) => match e.try_into_panic() {
+                                Ok(panic) => std::panic::resume_unwind(panic),
+                                // Cancelled: the runtime is shutting down.
+                                Err(_) => break,
+                            },
+                        };
+                    self.cache.insert(voicing, name.clone());
+                    name
+                }
+            };
             if names.send_if_modified(|current| {
                 let changed = *current != name;
                 *current = name;
@@ -47,6 +63,7 @@ impl ChordNamer {
 
 /// kord's best guess for these pitches, e.g. "Cmaj7". It needs at least
 /// three distinct pitch classes; anything less has no name.
+#[cfg(test)]
 pub fn chord_name(pitches: &[Pitch]) -> Option<String> {
     name_close_voicing(&close_voicing(pitches))
 }
@@ -59,12 +76,21 @@ fn name_close_voicing(voicing: &[Pitch]) -> Option<String> {
     let candidates = Chord::try_from_notes(&notes).ok()?;
     // kord's own order sometimes prefers exotic readings (E G C as
     // "Em(♯5)"): pick the plainest name, kord's order breaking ties.
-    candidates
+    let (_, chord) = candidates
         .iter()
-        .map(|c| c.name())
         .enumerate()
-        .min_by_key(|(i, name)| (oddness(name), *i))
-        .map(|(_, name)| name)
+        .min_by_key(|(i, c)| (oddness(&c.name()), *i))?;
+    let name = chord.name();
+    // An inversion says what is in the bass: C/E, Dm7/F (which kord leaves out).
+    let bass = *voicing.first()?;
+    if chord.root().id_index() % 12 == bass % 12 || name.contains('/') {
+        return Some(name);
+    }
+    let bass_name = morivar::note_name(bass);
+    Some(format!(
+        "{name}/{}",
+        bass_name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-')
+    ))
 }
 
 /// Alterations in parentheses count double, a slash (inversion) once.
@@ -100,8 +126,10 @@ mod tests {
 
     #[test]
     fn spread_and_inverted_voicings() {
-        // First inversion: kord names the chord, not the bass.
-        assert_eq!(chord_name(&[40, 55, 60, 72]).as_deref(), Some("C"));
+        // First inversion: the chord, over its bass.
+        assert_eq!(chord_name(&[40, 55, 60, 72]).as_deref(), Some("C/E"));
+        // F A C D: kord's plainest reading is Dm7, but F is in the bass.
+        assert_eq!(chord_name(&[53, 57, 60, 62]).as_deref(), Some("Dm7/F"));
         assert_eq!(close_voicing(&[48, 55, 64, 72]), vec![48, 52, 55]);
     }
 
