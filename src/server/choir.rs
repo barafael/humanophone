@@ -53,7 +53,16 @@ impl Choir {
                 .map(|d| start + Duration::from_millis(d));
             tokio::select! {
                 msg = rx.recv() => match msg {
-                    Some(msg) => self.handle(msg, now()),
+                    Some(msg) => {
+                        let new_conductor = matches!(msg, ChoirMsg::SetConductor(Some(_)));
+                        self.handle(msg, now());
+                        // Names only come on change: a new conductor (or one
+                        // back after leaving) still shows whatever it saw last.
+                        if new_conductor {
+                            let name = names.borrow().clone();
+                            self.tell_conductor(ServerMsg::Chord(name));
+                        }
+                    }
                     None => break,
                 },
                 _ = async { sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {}

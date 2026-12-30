@@ -338,27 +338,42 @@ fn Conductor() -> Element {
     let mut midi_error = use_signal(|| None::<String>);
     let mut sustain = use_signal(|| false);
     let mut down = use_signal(BTreeSet::<Pitch>::new);
+    // Keys let go while the pedal is down: still sounding.
+    let mut sustained = use_signal(BTreeSet::<Pitch>::new);
 
     let mut send = move |msg: ClientMsg| {
         match msg {
             ClientMsg::NoteOn(p) => {
                 down.write().insert(p);
+                sustained.write().remove(&p);
             }
             ClientMsg::NoteOff(p) => {
-                down.write().remove(&p);
+                if down.write().remove(&p) && *sustain.peek() {
+                    sustained.write().insert(p);
+                }
             }
             ClientMsg::Sustain(on) if on == *sustain.peek() => return,
-            ClientMsg::Sustain(on) => sustain.set(on),
+            ClientMsg::Sustain(on) => {
+                sustain.set(on);
+                if !on {
+                    sustained.write().clear();
+                }
+            }
             ClientMsg::SetRole(_) | ClientMsg::Hello { .. } | ClientMsg::Pong => {}
         }
         ctx.out.send(msg);
     };
 
-    // After a reconnect the server has released everything: re-send what is held.
+    // After a reconnect the server has released everything: re-send what is
+    // held, the notes the pedal holds included.
     use_effect(move || {
         (ctx.reconnects)();
         if *sustain.peek() {
             ctx.out.send(ClientMsg::Sustain(true));
+        }
+        for &p in sustained.peek().iter() {
+            ctx.out.send(ClientMsg::NoteOn(p));
+            ctx.out.send(ClientMsg::NoteOff(p));
         }
         for &p in down.peek().iter() {
             ctx.out.send(ClientMsg::NoteOn(p));

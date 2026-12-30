@@ -31,7 +31,7 @@ pub enum SongError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StepError {
-    #[error("beats must be positive")]
+    #[error("beats must be a positive number")]
     Beats,
     #[error("expected one chord symbol, or two or more note names like C4 E♭4")]
     Notes,
@@ -77,7 +77,7 @@ fn parse_line(line: &str) -> Result<Option<Step>, StepError> {
         }
         _ => 4.0,
     };
-    if !(beats > 0.0) {
+    if !(beats > 0.0 && beats.is_finite()) {
         return Err(StepError::Beats);
     }
 

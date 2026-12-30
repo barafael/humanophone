@@ -38,6 +38,8 @@ enum Error {
         source: song::SongError,
     },
     #[error(transparent)]
+    Tempo(#[from] player::TempoError),
+    #[error(transparent)]
     Tls(#[from] tls::TlsError),
     #[error("a task of ours failed")]
     Join(#[from] tokio::task::JoinError),
@@ -81,6 +83,8 @@ async fn run(args: Args) -> Result<(), Error> {
         Err(source) => return Err(Error::Song { path, source }),
     };
     info!("{} steps from {}", steps.len(), args.song.display());
+    // Before connecting: a tempo it cannot play is the user's to fix.
+    let player = Player::new(steps, args.bpm, args.repeat)?;
 
     let session = args.connect.session.unwrap_or_else(random_session);
     let connector = tls::connector(&args.connect.url, args.connect.ca.as_deref())?;
@@ -107,7 +111,6 @@ async fn run(args: Args) -> Result<(), Error> {
     info!("connected, playing at {} bpm", args.bpm);
     let printer = tokio::spawn(Printer::default().event_loop(events_rx));
 
-    let player = Player::new(steps, args.bpm, args.repeat);
     tokio::select! {
         player = player.event_loop(song_tx) => info!("played {} steps", player.played),
         _ = tokio::signal::ctrl_c() => info!("stopping"), // drops the song sender

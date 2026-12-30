@@ -7,7 +7,7 @@ use std::future::Future;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
@@ -158,8 +158,13 @@ impl Link {
         self.connects += 1;
         let _ = events.send(LinkEvent::Connected).await;
 
+        // Only what the server sends counts as a sign of life: our own
+        // outgoing notes must not keep a dead connection looking alive.
+        let silence = sleep(SILENCE);
+        tokio::pin!(silence);
         loop {
             tokio::select! {
+                () = &mut silence => return Session::Lost(Lost::Silent(SILENCE)),
                 msg = outgoing.recv() => {
                     let Some(msg) = msg else {
                         let _ = ws.close(None).await;
@@ -170,18 +175,18 @@ impl Link {
                         return Session::Lost(Lost::Socket(e));
                     }
                 }
-                frame = timeout(SILENCE, ws.next()) => {
+                frame = ws.next() => {
+                    silence.as_mut().reset(Instant::now() + SILENCE);
                     let msg = match frame {
-                        Err(_) => return Session::Lost(Lost::Silent(SILENCE)),
-                        Ok(None) | Ok(Some(Ok(Message::Close(_)))) => return Session::Lost(Lost::Closed),
-                        Ok(Some(Err(e))) => return Session::Lost(Lost::Socket(e)),
-                        Ok(Some(Ok(Message::Binary(bytes)))) => {
+                        None | Some(Ok(Message::Close(_))) => return Session::Lost(Lost::Closed),
+                        Some(Err(e)) => return Session::Lost(Lost::Socket(e)),
+                        Some(Ok(Message::Binary(bytes))) => {
                             match postcard::from_bytes::<ServerMsg>(&bytes) {
                                 Ok(msg) => msg,
                                 Err(e) => return Session::Lost(Lost::Undecodable(e)),
                             }
                         }
-                        Ok(Some(Ok(_))) => continue, // native ping/pong, text: not ours
+                        Some(Ok(_)) => continue, // native ping/pong, text: not ours
                     };
                     match msg {
                         ServerMsg::Ping => {

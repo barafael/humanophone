@@ -53,7 +53,11 @@ struct Args {
     list: bool,
 
     /// Capacity of the MIDI event queue.
-    #[arg(long, default_value_t = 256)]
+    #[arg(
+        long,
+        default_value_t = 256,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+    )]
     queue: usize,
 }
 
