@@ -126,6 +126,8 @@ impl Writer {
     {
         let mut heartbeat = interval(Duration::from_millis(HEARTBEAT_MS));
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // The first tick is immediate: take it, so the first ping comes a heartbeat in.
+        heartbeat.tick().await;
         loop {
             let msg = tokio::select! {
                 msg = inbox.recv() => match msg {

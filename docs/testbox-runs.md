@@ -91,33 +91,19 @@ Outages:
 - The server crashing mid-song: back 1.5 s later; the singers reconnect, and jobbard reconnects by
   itself and replays its keys. Everyone sounds again 0.25 s after the server is back.
 
-## Open: what could be better
+## Decided (2026-12-30)
 
-In order of how much a singer would notice:
-
-1. **A lost conductor freezes the choir for 15 s.** This is the timeout every connection has
-   (`TIMEOUT_MS`, three heartbeats). For singers that is fine. For the conductor it means 15 s of
-   a chord nobody is playing. Options:
-   - a shorter heartbeat and timeout for everyone (2 s and 6 s triples the idle traffic,
-     ~100 B/s a client);
-   - a shorter timeout for the conductor only, with its client pinging more often (only one
-     connection pays);
-   - releasing the singers when the conductor misses one heartbeat, while it may still come
-     back.
-2. **A chord rolled 40 ms per note is heard as an arpeggio.** The soprano was told 4 notes in
-   155 ms: each key over 30 ms after the last was a chord of its own. The window is now 50 ms
-   (20 ms more latency on every chord), which halves that. To hold the whole roll together,
-   `MAX_CHORD_SPREAD` would have to reach past 120 ms, which only a slow roll ever waits for.
-3. **A client that never says hello is told it is `Incompatible`** after 15 s. It is silent, not
-   incompatible: closing without a message would say no more than is known.
-4. **Every connection is pinged the moment it opens** (tokio's `interval` ticks at once), on top of
-   the Note it gets. Harmless; `interval_at(now + HEARTBEAT)` would skip it.
-5. **Doubling prefers unison to octaves.** A C triad on six singers: three on G4, and tenor and
-   bass both on C3. Octave-shifting costs more than doubling (`OCTAVE_SHIFT` 5 against
-   `DOUBLE_OUTER` 2). A choir would rather sing C3 and C4 than C3 twice.
-6. **Under the pedal, the bass stays on the old chord's root.** F over a sustained C is sung over
-   C3. That is what a piano with the pedal down sounds like, but maybe not what the conductor
-   means.
+1. **A lost conductor holds the choir for 15 s**, the timeout every connection has
+   (`TIMEOUT_MS`, three heartbeats). Kept: one timeout for everyone.
+2. **Rolled chords:** `CHORD_WINDOW` went from 30 to 50 ms, which halves how often a 40 ms roll
+   re-voices. It is a tunable; up to 500 ms is reasonable for slow, deliberate playing.
+3. **A client that never says hello is told `Incompatible`** after 15 s. Kept.
+4. **The first ping came the moment a connection opened** (tokio's `interval` ticks at once).
+   Fixed: the writer takes that first tick before its loop, so the first ping is a heartbeat in.
+5. **Doubling prefers unison to octaves** (a C triad on six singers: tenor and bass both on C3).
+   Kept: unisons are easier to sing in tune and keep each part in its range.
+6. **Under the pedal, the bass stays on the old chord's root** (F over a sustained C is sung over
+   C3), as a piano with the pedal down sounds. Kept.
 
 Not worth changing: the protocol is already about as small as a websocket allows. On a bad link,
 being up to a second late is TCP holding back what follows a loss, and only datagrams
