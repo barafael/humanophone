@@ -1,5 +1,52 @@
 [workspace]
+members = [".", "morivar", "client_utils", "pekisch", "jobbard", "testbox"]
+resolver = "3"
 
-members = ["abegg", "jobbard", "morivar", "pehnt", "pekisch", "quinnipak"]
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
 
-resolver = "2"
+[workspace.dependencies]
+morivar = { path = "morivar" }
+client_utils = { path = "client_utils" }
+thiserror = "2"
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+kord = { version = "0.8", default-features = false }
+postcard = { version = "1", features = ["use-std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1" }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[package]
+name = "humanophone"
+description = "Server and web app: a conductor plays, every singer gets their own note"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+morivar.workspace = true
+dioxus = { version = "0.7", features = ["fullstack"] }
+# Enables the compact binary (postcard) websocket encoding.
+dioxus-fullstack = { version = "0.7", features = ["postcard"] }
+serde.workspace = true
+futures.workspace = true
+tokio = { workspace = true, features = ["sync", "macros", "time", "rt-multi-thread", "net"], optional = true }
+kord = { workspace = true, optional = true }
+axum-server = { version = "0.9", features = ["tls-rustls"], optional = true }
+thiserror = { workspace = true, optional = true }
+
+[features]
+default = ["web"]
+web = ["dioxus/web"]
+server = ["dioxus/server", "dep:tokio", "dep:kord", "dep:axum-server", "dep:thiserror"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "macros", "rt"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+gloo-timers = { version = "0.3", features = ["futures"] }
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Window", "Storage"] }

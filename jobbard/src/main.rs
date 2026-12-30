@@ -1,164 +1,124 @@
-#![feature(never_type)]
-#![doc = include_str!("../README.md")]
+//! Jobbard: plays a song file to the humanophone as its conductor, for
+//! rehearsing and load-testing without a keyboard.
+//!
+//! ```text
+//! Player ─▶ Link ─▶ server
+//!            └──▶ Printer
+//! ```
+//!
+//! The player starts once the link is connected, and its end (or Ctrl-C)
+//! drains the pipeline.
 
-use std::{fs::File, io::BufReader, path::PathBuf, sync::Arc, time::Duration};
+mod player;
+mod song;
 
-use anyhow::Context;
-use clap::{command, Parser};
+use clap::Parser;
 use client_utils::{
-    announce_as_publisher, announce_protocol_version, create_client, create_uri, create_watchdog,
-    flatten,
+    Chain, ConnectArgs, Link, LinkEvent, Printer, Stop, init_logging, random_session, tls,
 };
-use futures_util::SinkExt;
-use klib::core::{
-    chord::{Chord, Chordable},
-    modifier::{Degree, Extension, Modifier},
-    note,
-};
-use morivar::{PublisherToServer, ServerToPublisher, ToMessage};
-use simple_tokio_watchdog::{Expired, Signal};
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    select,
-};
-use tokio_websockets::WebsocketStream;
+use morivar::Role;
+use player::Player;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-#[derive(Debug, Parser)]
-#[command(author, version)]
-struct Arguments {
-    #[command(flatten)]
-    args: morivar::cli::ClientArguments,
-
-    /// The input file containing chords
-    #[arg(long, default_value = "song.json")]
-    song: PathBuf,
-
-    /// A path for generating a simple song template file with 4 chords in it
-    #[arg(short, long)]
-    template: Option<PathBuf>,
-
-    /// The interval to play new chords at
-    #[arg(long, default_value_t = Duration::from_secs(5).into())]
-    interval: humantime::Duration,
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error("cannot read {}", .path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot play {}", .path.display())]
+    Song {
+        path: PathBuf,
+        #[source]
+        source: song::SongError,
+    },
+    #[error(transparent)]
+    Tempo(#[from] player::TempoError),
+    #[error(transparent)]
+    Tls(#[from] tls::TlsError),
+    #[error("a task of ours failed")]
+    Join(#[from] tokio::task::JoinError),
+    #[error("stopped by the server")]
+    Stopped(#[source] Stop),
 }
 
-fn simple_sequence() -> [Chord; 4] {
-    let gm9 = Chord::new(note::G).minor().seven().add9().add11();
-    let c9 = Chord::new(note::C)
-        .dominant(Degree::Seven)
-        .with_modifier(Modifier::Flat9)
-        .add13();
-    let f69 = Chord::new(note::F).add_six().add_nine();
-    let ab13 = Chord::new(note::D)
-        .dominant7()
-        .with_extension(Extension::Flat13)
-        .with_modifier(Modifier::Sharp9);
-    [gm9, c9, f69, ab13]
+#[derive(Debug, Parser)]
+#[command(version, about)]
+struct Args {
+    #[command(flatten)]
+    connect: ConnectArgs,
+
+    /// Song file: one `<chord symbol | notes | -> [beats]` per line.
+    #[arg(default_value = "jobbard/songs/example.txt")]
+    song: PathBuf,
+
+    /// Tempo in beats per minute.
+    #[arg(long, default_value_t = 60.0)]
+    bpm: f64,
+
+    /// Play the song over and over.
+    #[arg(long = "loop")]
+    repeat: bool,
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
-
-    let args = Arguments::parse();
-    let song = args.song;
-    let template = args.template;
-    let interval = args.interval;
-    let args = args.args;
-    let secure = args.secure;
-    let id = args.id;
-
-    if let Some(path) = template {
-        let song = simple_sequence();
-        std::fs::write(path, serde_json::to_string_pretty(&song).unwrap()).unwrap();
-        info!("Wrote template song, exiting");
-        return Ok(());
-    }
-
-    let song: Vec<Chord> = serde_json::from_reader(BufReader::new(File::open(song)?))?;
-    let song = Arc::new(song);
-
-    let uri = create_uri(args.url, secure)?;
-
-    loop {
-        let id = id.clone();
-        let uri = uri.clone();
-        let song = Arc::clone(&song);
-        let handle = tokio::spawn(async move {
-            let song = song.iter().cycle();
-            info!("Attempting to connect to server");
-            let mut stream = create_client(&uri, secure).await?;
-
-            let result = jobbard(&mut stream, &id, args.pingpong, &interval, song.clone()).await;
-            if let Err(e) = stream
-                .send(PublisherToServer::PublishSilence.to_message())
-                .await
-            {
-                warn!("Failed to publish final silence: {e:?}");
-            }
-            if let Err(e) = stream.close(None, None).await {
-                warn!("Failed to close the stream: {e:?}");
-            }
-            result
-        });
-        let error = tokio::try_join!(flatten(handle));
-        warn!("Failed to handle connection: {error:?}");
-
-        tokio::time::sleep(client_utils::jittering_retry_duration()).await;
-    }
+async fn main() -> ExitCode {
+    init_logging();
+    client_utils::exit(run(Args::parse()).await)
 }
 
-/// Handle the client connection
-async fn jobbard<S>(
-    stream: &mut WebsocketStream<S>,
-    id: &str,
-    pingpong: bool,
-    interval: &Duration,
-    mut song: impl Iterator<Item = &Chord>,
-) -> anyhow::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    announce_protocol_version(stream).await?;
+async fn run(args: Args) -> Result<(), Error> {
+    let path = args.song.clone();
+    let text = match tokio::fs::read_to_string(&path).await {
+        Ok(text) => text,
+        Err(source) => return Err(Error::Read { path, source }),
+    };
+    let steps = match song::parse_song(&text) {
+        Ok(steps) => steps,
+        Err(source) => return Err(Error::Song { path, source }),
+    };
+    info!("{} steps from {}", steps.len(), args.song.display());
+    // Before connecting: a tempo it cannot play is the user's to fix.
+    let player = Player::new(steps, args.bpm, args.repeat)?;
 
-    announce_as_publisher(id, stream).await?;
+    let session = args.connect.session.unwrap_or_else(random_session);
+    let connector = tls::connector(&args.connect.url, args.connect.ca.as_deref())?;
+    let link = Link::new(args.connect.url, connector, Role::Conductor, session);
+    let (song_tx, song_rx) = mpsc::channel(64);
+    let (events_tx, mut events_rx) = mpsc::channel(64);
+    let link = tokio::spawn(link.event_loop(song_rx, events_tx));
 
-    let mut chord_interval = tokio::time::interval(*interval + Duration::from_millis(500));
-
-    let (mut interval, watchdog, mut expiration) = create_watchdog().await?;
-
+    // Don't start the song into the void: wait for the first connection.
     loop {
-        select! {
-            msg = stream.next() => {
-                let Some(Ok(msg)) = msg else {
-                    anyhow::bail!("Error receiving message: {msg:?}");
-                };
-                let Ok(msg) = msg.as_text() else {
-                   anyhow::bail!("Expected text message, got: {msg:?}");
-                };
-                let Ok(ServerToPublisher::Pong) = serde_json::from_str(msg) else {
-                    anyhow::bail!("Expected Pong, got: {msg:?}");
-                };
-                watchdog.send(Signal::Stop).await.context("Failed to stop watchdog")?;
-            }
-            _p = chord_interval.tick() => {
-                let chord = song.next().unwrap();
-                info!("Sending chord {chord}");
-                stream
-                    .send(PublisherToServer::PublishChord(chord.clone()).to_message())
-                    .await?;
-                stream.send(PublisherToServer::PublishSilence.to_message()).await?;
-            }
-            _i = interval.tick(), if pingpong => {
-                info!("Sending Ping!");
-                watchdog.send(Signal::Reset).await?;
-                stream.send(PublisherToServer::Ping.to_message()).await?;
-            }
-            e = &mut expiration, if pingpong => {
-                let Expired = e.context("Failed to monitor watchdog")?;
-                anyhow::bail!("Server failed to pong");
+        match events_rx.recv().await {
+            Some(LinkEvent::Connected) => break,
+            Some(LinkEvent::Disconnected(why)) => warn!("not connected yet: {}", Chain(&why)),
+            Some(_) => {}
+            // The link ends before connecting only when the server stops it.
+            None => {
+                return link
+                    .await?
+                    .stopped
+                    .map_or(Ok(()), |s| Err(Error::Stopped(s)));
             }
         }
+    }
+    info!("connected, playing at {} bpm", args.bpm);
+    let printer = tokio::spawn(Printer::default().event_loop(events_rx));
+
+    tokio::select! {
+        player = player.event_loop(song_tx) => info!("played {} steps", player.played),
+        _ = tokio::signal::ctrl_c() => info!("stopping"), // drops the song sender
+    }
+    let link = link.await?;
+    printer.await?;
+    match link.stopped {
+        Some(stop) => Err(Error::Stopped(stop)),
+        None => Ok(()),
     }
 }
