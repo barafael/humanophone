@@ -9,7 +9,7 @@ pub type Millis = u64;
 
 /// Key events this close together are treated as one chord: the window
 /// restarts with every event...
-pub const CHORD_WINDOW: Millis = 30;
+pub const CHORD_WINDOW: Millis = 50;
 /// ...but never stretches further than this past the first event, so a slow
 /// arpeggio can't hold everyone back.
 pub const MAX_CHORD_SPREAD: Millis = 80;
@@ -272,7 +272,7 @@ mod tests {
     #[test]
     fn slow_roll_is_still_one_update() {
         let mut e = satb();
-        // 20 ms between keys: 60 ms total spread, beyond a fixed 30 ms window.
+        // 20 ms between keys: 60 ms total spread, beyond one window.
         for (i, n) in [48, 55, 64, 72].into_iter().enumerate() {
             let t = 100 + i as Millis * 20;
             e.note_on(n, t);

@@ -15,6 +15,10 @@ Newest entries go at the end of each section.
 - 2026-12-30, with findings 1–6 fixed, and the server on Dioxus's own router
   (`dioxus::server::router`, state as an axum `Extension`): **64 of 64 passed**, 14 scenarios in
   2 minutes. The figures below are from this run.
+- 2026-12-30, `CHORD_WINDOW` 30 → 50 ms (open item 2): `rolled choir crowd lossy`, 20 of 20
+  passed. Key to note is now 51–52 ms median (57 ms max with 120 singers). A roll 40 ms a note
+  gives [2, 2, 1, 1] updates per singer instead of [4, 3, 2, 1]: `MAX_CHORD_SPREAD` (80 ms) still
+  cuts a 120 ms roll in two. The 15 ms roll and the arpeggio are as before.
 
 ## Findings, fixed
 
@@ -52,7 +56,7 @@ Newest entries go at the end of each section.
 
 Clean network (every scenario but `lossy`, `conductor-lost`, `singer-outage`):
 
-- **Key to note: 30–32 ms, of which 30 ms is the chord window** (`CHORD_WINDOW`). The server's own
+- **Key to note: 30–32 ms, of which 30 ms is the chord window** (`CHORD_WINDOW`, 50 ms since). The server's own
   part is under 2 ms; with 120 singers the first is told 33 ms after the key, the last 37–39 ms
   (fan-out 1–7 ms). The rest after a release comes 80 ms after it (`RELEASE_GRACE`), by design.
 - **One update per singer per chord**, legato too (release and press within a few ms): nobody is
@@ -100,9 +104,10 @@ In order of how much a singer would notice:
      connection pays);
    - releasing the singers when the conductor misses one heartbeat, while it may still come
      back.
-2. **A chord rolled 40 ms per note is heard as an arpeggio.** The soprano is told 4 notes in
-   155 ms: each key over 30 ms after the last is a chord of its own. A window of 45–50 ms would
-   hold most rolls together, for 15–20 ms more latency on every chord.
+2. **A chord rolled 40 ms per note is heard as an arpeggio.** The soprano was told 4 notes in
+   155 ms: each key over 30 ms after the last was a chord of its own. The window is now 50 ms
+   (20 ms more latency on every chord), which halves that. To hold the whole roll together,
+   `MAX_CHORD_SPREAD` would have to reach past 120 ms, which only a slow roll ever waits for.
 3. **A client that never says hello is told it is `Incompatible`** after 15 s. It is silent, not
    incompatible: closing without a message would say no more than is known.
 4. **Every connection is pinged the moment it opens** (tokio's `interval` ticks at once), on top of
